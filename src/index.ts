@@ -55,6 +55,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { GoogleGenerativeAI, Part } from "@google/generative-ai";
 import dotenv from "dotenv";
+import sharp from "sharp";
 
 dotenv.config();
 
@@ -67,17 +68,103 @@ if (!API_KEY) {
 
 const genAI = new GoogleGenerativeAI(API_KEY);
 
-// Model selection via environment variable
-type ModelOption = "gemini-3.1-flash-image-preview" | "gemini-3-pro-image-preview";
-const VALID_MODELS: ModelOption[] = ["gemini-3.1-flash-image-preview", "gemini-3-pro-image-preview"];
-const DEFAULT_MODEL: ModelOption = "gemini-3.1-flash-image-preview";
+// Model selection: short aliases or full model IDs, via NANOBANANA_MODEL or set_model
+const MODEL_ALIASES = {
+  "nb3": "gemini-nano-banana-3",
+  "nb2.1": "gemini-nano-banana-2.1",
+  "flash": "gemini-3.1-flash-image-preview",
+  "pro": "gemini-3-pro-image-preview",
+} as const;
+type ModelAlias = keyof typeof MODEL_ALIASES;
+type ModelOption = typeof MODEL_ALIASES[ModelAlias];
+const VALID_MODELS = Object.values(MODEL_ALIASES) as ModelOption[];
+const DEFAULT_MODEL: ModelOption = MODEL_ALIASES["nb3"];
 
-const selectedModel = process.env.NANOBANANA_MODEL as ModelOption | undefined;
-const IMAGE_MODEL: ModelOption = selectedModel && VALID_MODELS.includes(selectedModel)
-  ? selectedModel
-  : DEFAULT_MODEL;
+function resolveModel(value: string | undefined): ModelOption | undefined {
+  if (!value) return undefined;
+  if (value in MODEL_ALIASES) return MODEL_ALIASES[value as ModelAlias];
+  return VALID_MODELS.includes(value as ModelOption) ? (value as ModelOption) : undefined;
+}
 
-console.error(`NanoBanana MCP: Using model ${IMAGE_MODEL}`);
+const envModel = process.env.NANOBANANA_MODEL;
+if (envModel && !resolveModel(envModel)) {
+  console.error(`NanoBanana MCP: unknown NANOBANANA_MODEL "${envModel}", using ${DEFAULT_MODEL}`);
+}
+const IMAGE_MODEL: ModelOption = resolveModel(envModel) ?? DEFAULT_MODEL;
+
+// Output resolution: 1K / 2K / 4K, via NANOBANANA_IMAGE_SIZE, set_image_size or image_size
+const VALID_IMAGE_SIZES = ["1K", "2K", "4K"] as const;
+type ImageSize = typeof VALID_IMAGE_SIZES[number];
+
+function resolveImageSize(value: string | undefined): ImageSize | undefined {
+  if (!value) return undefined;
+  const normalized = value.toUpperCase();
+  return VALID_IMAGE_SIZES.includes(normalized as ImageSize) ? (normalized as ImageSize) : undefined;
+}
+
+const envImageSize = process.env.NANOBANANA_IMAGE_SIZE;
+if (envImageSize && !resolveImageSize(envImageSize)) {
+  console.error(`NanoBanana MCP: unknown NANOBANANA_IMAGE_SIZE "${envImageSize}", using the model default`);
+}
+const DEFAULT_IMAGE_SIZE: ImageSize | undefined = resolveImageSize(envImageSize);
+
+console.error(`NanoBanana MCP: Using model ${IMAGE_MODEL}, image size ${DEFAULT_IMAGE_SIZE ?? "model default"}`);
+
+// Images larger than this are not returned inline at full size: the MCP client gets a JPEG preview
+const PREVIEW_MAX_SIDE = 1568;
+// Reference images (style references, session history) are shrunk to keep the request under Gemini's 20 MB limit
+const REFERENCE_MAX_SIDE = 2048;
+const MAX_EDIT_SOURCE_BYTES = 7 * 1024 * 1024;
+
+function mimeTypeForPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".heic") return "image/heic";
+  if (ext === ".heif") return "image/heif";
+  return "image/png";
+}
+
+// Prepares an image for use as a reference: transparent images are put on white (the colour under
+// transparent pixels is arbitrary and the model would see it), large ones are shrunk.
+async function toReferenceImage(data: Buffer, mimeType: string): Promise<{ data: string; mimeType: string }> {
+  const meta = await sharp(data).metadata();
+  const longSide = Math.max(meta.width ?? 0, meta.height ?? 0);
+  if (!meta.hasAlpha && longSide <= REFERENCE_MAX_SIDE && data.length <= 3 * 1024 * 1024) {
+    return { data: data.toString("base64"), mimeType };
+  }
+  const prepared = await sharp(data)
+    .rotate()
+    .flatten({ background: "#ffffff" })
+    .resize({ width: REFERENCE_MAX_SIDE, height: REFERENCE_MAX_SIDE, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+  return { data: prepared.toString("base64"), mimeType: "image/jpeg" };
+}
+
+// Keeps the image to be edited at full resolution, re-encoding only when the file is too large to send.
+async function toEditSourceImage(data: Buffer, mimeType: string): Promise<{ data: string; mimeType: string }> {
+  if (data.length <= MAX_EDIT_SOURCE_BYTES) {
+    return { data: data.toString("base64"), mimeType };
+  }
+  const reencoded = await sharp(data).rotate().jpeg({ quality: 95 }).toBuffer();
+  return { data: reencoded.toString("base64"), mimeType: "image/jpeg" };
+}
+
+// Inline preview for the MCP response; the saved file keeps full resolution.
+async function toPreview(data: Buffer, mimeType: string): Promise<{ data: string; mimeType: string; width: number; height: number }> {
+  const meta = await sharp(data).metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (Math.max(width, height) <= PREVIEW_MAX_SIDE && data.length <= 3 * 1024 * 1024) {
+    return { data: data.toString("base64"), mimeType, width, height };
+  }
+  const preview = await sharp(data)
+    .resize({ width: PREVIEW_MAX_SIDE, height: PREVIEW_MAX_SIDE, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 85 })
+    .toBuffer();
+  return { data: preview.toString("base64"), mimeType: "image/jpeg", width, height };
+}
 
 // Gemini REST API 직접 호출을 위한 설정
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -100,9 +187,10 @@ interface GeminiImageResponse {
 async function callGeminiImageAPI(
   parts: GeminiImageRequestPart[],
   aspectRatio: string,
-  model: ModelOption = IMAGE_MODEL
+  model: ModelOption = IMAGE_MODEL,
+  imageSize?: ImageSize
 ): Promise<GeminiImageResponse> {
-  const url = `${GEMINI_API_BASE}/${model}:streamGenerateContent?key=${API_KEY}`;
+  const url = `${GEMINI_API_BASE}/${model}:streamGenerateContent`;
 
   const requestBody = {
     contents: [
@@ -115,6 +203,7 @@ async function callGeminiImageAPI(
       responseModalities: ["IMAGE", "TEXT"],
       imageConfig: {
         aspectRatio,
+        ...(imageSize ? { imageSize } : {}),
       },
     },
   };
@@ -123,6 +212,7 @@ async function callGeminiImageAPI(
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      "x-goog-api-key": API_KEY!,
     },
     body: JSON.stringify(requestBody),
   });
@@ -192,6 +282,7 @@ interface ConversationContext {
   imageHistory: ImageHistoryEntry[];
   aspectRatio: AspectRatio | null;
   selectedModel: ModelOption | null;
+  imageSize: ImageSize | null;
 }
 
 const conversations = new Map<string, ConversationContext>();
@@ -246,9 +337,14 @@ function getOrCreateContext(conversationId: string): ConversationContext {
       imageHistory: [],
       aspectRatio: null,  // Must be set via set_aspect_ratio before image generation
       selectedModel: null,  // Uses IMAGE_MODEL (env default) if not set
+      imageSize: null,  // Uses NANOBANANA_IMAGE_SIZE (env default) if not set
     });
   }
   return conversations.get(conversationId)!;
+}
+
+async function readReferenceImage(imagePath: string): Promise<{ data: string; mimeType: string }> {
+  return toReferenceImage(await fs.readFile(imagePath), mimeTypeForPath(imagePath));
 }
 
 async function imageToBase64(imagePath: string): Promise<string> {
@@ -256,6 +352,23 @@ async function imageToBase64(imagePath: string): Promise<string> {
   return imageBuffer.toString("base64");
 }
 
+
+// Output files are PNG unless the caller asks for .jpg/.jpeg (Nano Banana 3 returns JPEG; 4K as PNG is ~20 MB).
+function normalizeOutputPath(filePath: string): string {
+  if (/\.(png|jpe?g)$/i.test(filePath)) return filePath;
+  return filePath.replace(/\.[^/.]+$/, "") + ".png";
+}
+
+async function encodeForPath(base64: string, filePath: string): Promise<{ buffer: Buffer; mimeType: string }> {
+  const buffer = Buffer.from(base64, "base64");
+  const format = (await sharp(buffer).metadata()).format;
+  if (/\.jpe?g$/i.test(filePath)) {
+    if (format === "jpeg") return { buffer, mimeType: "image/jpeg" };
+    return { buffer: await sharp(buffer).jpeg({ quality: 95 }).toBuffer(), mimeType: "image/jpeg" };
+  }
+  if (format === "png") return { buffer, mimeType: "image/png" };
+  return { buffer: await sharp(buffer).png().toBuffer(), mimeType: "image/png" };
+}
 
 async function saveImageFromBuffer(buffer: Buffer, outputPath: string): Promise<void> {
   // Ensure directory exists
@@ -323,6 +436,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: [...VALID_ASPECT_RATIOS],
               description: "Aspect ratio for the generated image. Overrides session setting if provided.",
             },
+            image_size: {
+              type: "string",
+              enum: [...VALID_IMAGE_SIZES],
+              description: "Output resolution (1K, 2K or 4K). Overrides the session setting and NANOBANANA_IMAGE_SIZE.",
+            },
             output_path: {
               type: "string",
               description: "Optional path where to save the generated image. If not provided, saves to ~/Documents/nanobanana_generated/",
@@ -366,6 +484,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               enum: [...VALID_ASPECT_RATIOS],
               description: "Aspect ratio for the edited image. Overrides session setting if provided.",
+            },
+            image_size: {
+              type: "string",
+              enum: [...VALID_IMAGE_SIZES],
+              description: "Output resolution (1K, 2K or 4K). Overrides the session setting and NANOBANANA_IMAGE_SIZE.",
             },
             output_path: {
               type: "string",
@@ -438,14 +561,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "set_model",
-        description: "Set the Gemini model for this session. 'flash' for faster generation (default), 'pro' for higher quality.",
+        description: "Set the Gemini image model for this session: 'nb3' (Nano Banana 3, default), 'nb2.1' (Nano Banana 2.1), 'flash' (Nano Banana 2) or 'pro' (Nano Banana Pro).",
         inputSchema: {
           type: "object",
           properties: {
             model: {
               type: "string",
-              enum: ["flash", "pro"],
-              description: "Model to use: 'flash' (gemini-3.1-flash-image-preview) or 'pro' (gemini-3-pro-image-preview)",
+              enum: Object.keys(MODEL_ALIASES),
+              description: "Model to use: 'nb3' (gemini-nano-banana-3), 'nb2.1' (gemini-nano-banana-2.1), 'flash' (gemini-3.1-flash-image-preview) or 'pro' (gemini-3-pro-image-preview)",
             },
             conversation_id: {
               type: "string",
@@ -453,6 +576,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
           },
           required: ["model"],
+        },
+      },
+      {
+        name: "set_image_size",
+        description: "Set the output resolution for subsequent image generation and editing in this session.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            image_size: {
+              type: "string",
+              enum: [...VALID_IMAGE_SIZES],
+              description: "1K, 2K or 4K",
+            },
+            conversation_id: {
+              type: "string",
+              description: "Session ID to apply this setting to (default: 'default')",
+            },
+          },
+          required: ["image_size"],
         },
       },
     ],
@@ -505,13 +647,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 await fs.access(altPath);
                 resolvedPath = altPath;
               }
-              const base64 = await imageToBase64(resolvedPath);
-              messageParts.push({
-                inlineData: {
-                  mimeType: "image/png",
-                  data: base64,
-                },
-              });
+              messageParts.push({ inlineData: await readReferenceImage(resolvedPath) });
             }
           } catch (error) {
             failedImages.push({
@@ -561,6 +697,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const {
           prompt,
           aspect_ratio,
+          image_size,
           output_path,
           conversation_id = "default",
           use_image_history = false,
@@ -608,13 +745,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 if (!path.isAbsolute(resolvedPath)) {
                   resolvedPath = path.join(process.cwd(), resolvedPath);
                 }
-                const base64 = await imageToBase64(resolvedPath);
-                parts.push({
-                  inlineData: {
-                    mimeType: "image/png",
-                    data: base64,
-                  },
-                });
+                parts.push({ inlineData: await readReferenceImage(resolvedPath) });
               } catch (error) {
                 failedReferenceImages.push({
                   path: imgPath,
@@ -629,10 +760,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             const recentImages = context.imageHistory.slice(-MAX_REFERENCE_IMAGES);
             for (const img of recentImages) {
               parts.push({
-                inlineData: {
-                  mimeType: img.mimeType,
-                  data: img.base64Data,
-                },
+                inlineData: await toReferenceImage(Buffer.from(img.base64Data, "base64"), img.mimeType),
               });
             }
           }
@@ -646,7 +774,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
           // REST API 직접 호출 (세션 모델 우선, 없으면 환경 변수 기본값)
           const effectiveModel = context.selectedModel ?? IMAGE_MODEL;
-          const apiResponse = await callGeminiImageAPI(parts, effectiveAspectRatio, effectiveModel);
+          if (image_size && !resolveImageSize(image_size)) {
+            return {
+              content: [{
+                type: "text",
+                text: `Invalid image size: ${image_size}. Valid: ${VALID_IMAGE_SIZES.join(", ")}`,
+              }],
+              isError: true,
+            };
+          }
+          const effectiveImageSize = resolveImageSize(image_size) ?? context.imageSize ?? DEFAULT_IMAGE_SIZE;
+          const apiResponse = await callGeminiImageAPI(parts, effectiveAspectRatio, effectiveModel, effectiveImageSize);
 
           if (apiResponse.error) {
             return {
@@ -669,7 +807,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             };
           }
 
-          // Determine output path - always ensure PNG extension
+          // Determine output path (.png by default, .jpg/.jpeg kept as JPEG)
           let finalPath = output_path;
           if (!finalPath) {
             const homeDir = os.homedir();
@@ -681,21 +819,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             if (!path.isAbsolute(finalPath)) {
               finalPath = path.join(process.cwd(), finalPath);
             }
-            if (!finalPath.toLowerCase().endsWith('.png')) {
-              finalPath = finalPath.replace(/\.[^/.]+$/, '') + '.png';
-            }
+            finalPath = normalizeOutputPath(finalPath);
           }
 
-          // Save image
-          const buffer = Buffer.from(apiResponse.imageData, 'base64');
+          // Save image at full resolution
+          const { buffer, mimeType: savedMimeType } = await encodeForPath(apiResponse.imageData, finalPath);
           await saveImageFromBuffer(buffer, finalPath);
+          const preview = await toPreview(buffer, savedMimeType);
+          const sizeLine = `Model: ${effectiveModel}, ${preview.width}x${preview.height} px` +
+            (effectiveImageSize ? ` (${effectiveImageSize})` : "");
 
           // 생성된 이미지를 히스토리에 저장
           addImageToHistory(context, {
             id: generateImageId(),
             filePath: finalPath,
-            base64Data: apiResponse.imageData,
-            mimeType: "image/png",
+            base64Data: buffer.toString("base64"),
+            mimeType: savedMimeType,
             prompt: prompt,
             timestamp: Date.now(),
             type: "generated",
@@ -704,6 +843,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           let successText = `Image generated successfully!\n` +
                 `Prompt: "${prompt}"\n` +
                 `Saved to: ${finalPath}\n` +
+                `${sizeLine}\n` +
                 `Session: ${conversation_id} (history: ${context.imageHistory.length} images)`;
 
           if (failedReferenceImages.length > 0) {
@@ -717,7 +857,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
           return {
             content: [
-              { type: "image", data: apiResponse.imageData, mimeType: "image/png" },
+              { type: "image", data: preview.data, mimeType: preview.mimeType },
               { type: "text", text: successText },
             ],
           };
@@ -736,6 +876,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           image_path,
           edit_prompt,
           aspect_ratio,
+          image_size,
           output_path,
           conversation_id = "default",
           reference_images = [],
@@ -773,12 +914,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           // 히스토리 참조 확인 ("last", "history:N")
           let resolvedImagePath = image_path;
           let imageBase64: string;
+          let imageMimeType: string;
 
           const historyImage = getImageFromHistory(context, image_path);
           if (historyImage) {
             // 히스토리에서 이미지 가져오기
             resolvedImagePath = historyImage.filePath;
             imageBase64 = historyImage.base64Data;
+            imageMimeType = historyImage.mimeType;
           } else {
             // 파일 경로로 처리
             if (!path.isAbsolute(resolvedImagePath)) {
@@ -802,6 +945,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
             // Read the original image
             imageBase64 = await imageToBase64(resolvedImagePath);
+            imageMimeType = mimeTypeForPath(resolvedImagePath);
           }
 
           // contents 구성: 참조 이미지들 + 프롬프트 + 원본 이미지
@@ -816,10 +960,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               const refHistoryImage = getImageFromHistory(context, imgRef);
               if (refHistoryImage) {
                 parts.push({
-                  inlineData: {
-                    mimeType: refHistoryImage.mimeType,
-                    data: refHistoryImage.base64Data,
-                  },
+                  inlineData: await toReferenceImage(Buffer.from(refHistoryImage.base64Data, "base64"), refHistoryImage.mimeType),
                 });
               } else {
                 // File path
@@ -836,13 +977,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                   await fs.access(altPath);
                   refPath = altPath;
                 }
-                const refBase64 = await imageToBase64(refPath);
-                parts.push({
-                  inlineData: {
-                    mimeType: "image/png",
-                    data: refBase64,
-                  },
-                });
+                parts.push({ inlineData: await readReferenceImage(refPath) });
               }
             } catch (error) {
               failedReferenceImages.push({
@@ -853,22 +988,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
 
           // 2. 편집 프롬프트
-          const editingPrompt = `Based on this image, generate a new edited version with the following modifications: ${edit_prompt}
+          const editingPrompt = `Edit the provided image as follows: ${edit_prompt}
 
-IMPORTANT: Create a completely new image that incorporates the requested changes while maintaining the style and overall composition of the original.`;
+Keep everything the instructions do not mention exactly as it is in the original: framing, people, objects, text, colours and lighting.`;
           parts.push({ text: editingPrompt });
 
-          // 3. 원본 이미지
+          // 3. 원본 이미지 (full resolution; re-encoded only when too large to send)
           parts.push({
-            inlineData: {
-              mimeType: "image/png",
-              data: imageBase64,
-            },
+            inlineData: await toEditSourceImage(Buffer.from(imageBase64, "base64"), imageMimeType),
           });
 
           // REST API 직접 호출 (세션 모델 우선, 없으면 환경 변수 기본값)
           const effectiveModel = context.selectedModel ?? IMAGE_MODEL;
-          const apiResponse = await callGeminiImageAPI(parts, effectiveAspectRatio, effectiveModel);
+          if (image_size && !resolveImageSize(image_size)) {
+            return {
+              content: [{
+                type: "text",
+                text: `Invalid image size: ${image_size}. Valid: ${VALID_IMAGE_SIZES.join(", ")}`,
+              }],
+              isError: true,
+            };
+          }
+          const effectiveImageSize = resolveImageSize(image_size) ?? context.imageSize ?? DEFAULT_IMAGE_SIZE;
+          const apiResponse = await callGeminiImageAPI(parts, effectiveAspectRatio, effectiveModel, effectiveImageSize);
 
           if (apiResponse.error) {
             return {
@@ -891,7 +1033,7 @@ IMPORTANT: Create a completely new image that incorporates the requested changes
             };
           }
 
-          // Determine output path - ensure PNG extension for edited images
+          // Determine output path (.png by default, .jpg/.jpeg kept as JPEG)
           let finalPath = output_path;
           if (!finalPath) {
             const origName = historyImage ? `history_${historyImage.id}` : path.parse(image_path).name;
@@ -904,21 +1046,22 @@ IMPORTANT: Create a completely new image that incorporates the requested changes
             if (!path.isAbsolute(finalPath)) {
               finalPath = path.join(process.cwd(), finalPath);
             }
-            if (!finalPath.toLowerCase().endsWith('.png')) {
-              finalPath = finalPath.replace(/\.[^/.]+$/, '') + '.png';
-            }
+            finalPath = normalizeOutputPath(finalPath);
           }
 
-          // Save image
-          const buffer = Buffer.from(apiResponse.imageData, 'base64');
+          // Save image at full resolution
+          const { buffer, mimeType: savedMimeType } = await encodeForPath(apiResponse.imageData, finalPath);
           await saveImageFromBuffer(buffer, finalPath);
+          const preview = await toPreview(buffer, savedMimeType);
+          const sizeLine = `Model: ${effectiveModel}, ${preview.width}x${preview.height} px` +
+            (effectiveImageSize ? ` (${effectiveImageSize})` : "");
 
           // 편집된 이미지를 히스토리에 저장
           addImageToHistory(context, {
             id: generateImageId(),
             filePath: finalPath,
-            base64Data: apiResponse.imageData,
-            mimeType: "image/png",
+            base64Data: buffer.toString("base64"),
+            mimeType: savedMimeType,
             prompt: edit_prompt,
             timestamp: Date.now(),
             type: "edited",
@@ -928,6 +1071,7 @@ IMPORTANT: Create a completely new image that incorporates the requested changes
                 `Original: ${historyImage ? `[${image_path}] ${resolvedImagePath}` : resolvedImagePath}\n` +
                 `Edit request: "${edit_prompt}"\n` +
                 `Saved to: ${finalPath}\n` +
+                `${sizeLine}\n` +
                 `Session: ${conversation_id} (history: ${context.imageHistory.length} images)`;
 
           if (failedReferenceImages.length > 0) {
@@ -941,7 +1085,7 @@ IMPORTANT: Create a completely new image that incorporates the requested changes
 
           return {
             content: [
-              { type: "image", data: apiResponse.imageData, mimeType: "image/png" },
+              { type: "image", data: preview.data, mimeType: preview.mimeType },
               { type: "text", text: successText },
             ],
           };
@@ -1034,28 +1178,50 @@ IMPORTANT: Create a completely new image that incorporates the requested changes
       case "set_model": {
         const { model, conversation_id = "default" } = args as any;
 
-        const modelMap: Record<string, ModelOption> = {
-          "flash": "gemini-3.1-flash-image-preview",
-          "pro": "gemini-3-pro-image-preview",
-        };
+        const resolved = resolveModel(model);
 
-        if (!modelMap[model]) {
+        if (!resolved) {
           return {
             content: [{
               type: "text",
-              text: `Invalid model: ${model}. Use 'flash' or 'pro'.`,
+              text: `Invalid model: ${model}. Use one of: ${Object.keys(MODEL_ALIASES).join(", ")}.`,
             }],
             isError: true,
           };
         }
 
         const context = getOrCreateContext(conversation_id);
-        context.selectedModel = modelMap[model];
+        context.selectedModel = resolved;
 
         return {
           content: [{
             type: "text",
-            text: `✓ Model set to ${model} (${modelMap[model]}) for session: ${conversation_id}`,
+            text: `✓ Model set to ${model} (${resolved}) for session: ${conversation_id}`,
+          }],
+        };
+      }
+
+      case "set_image_size": {
+        const { image_size, conversation_id = "default" } = args as any;
+        const resolved = resolveImageSize(image_size);
+
+        if (!resolved) {
+          return {
+            content: [{
+              type: "text",
+              text: `Invalid image size: ${image_size}. Valid: ${VALID_IMAGE_SIZES.join(", ")}`,
+            }],
+            isError: true,
+          };
+        }
+
+        const context = getOrCreateContext(conversation_id);
+        context.imageSize = resolved;
+
+        return {
+          content: [{
+            type: "text",
+            text: `✓ Image size set to ${resolved} for session: ${conversation_id}`,
           }],
         };
       }

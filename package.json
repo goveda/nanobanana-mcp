@@ -1,7 +1,7 @@
 {
-  "name": "@ycse/nanobanana-mcp",
-  "version": "1.1.1",
-  "description": "MCP server for Gemini 3.1 Flash with vision, chat, and image generation capabilities",
+  "name": "@goveda/nanobanana-mcp",
+  "version": "1.2.0",
+  "description": "GoVeda fork of @ycse/nanobanana-mcp: Gemini image generation and editing with Nano Banana 3 and 1K/2K/4K output",
   "main": "dist/index.js",
   "type": "module",
   "bin": {
@@ -23,11 +23,11 @@
     "claude",
     "model-context-protocol"
   ],
-  "author": "YCSE",
+  "author": "YCSE (original); GoVeda (fork)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YCSE/nanobanana-mcp.git"
+    "url": "https://github.com/goveda/nanobanana-mcp.git"
   },
   "bugs": {
     "url": "https://github.com/YCSE/nanobanana-mcp/issues"
@@ -37,7 +37,8 @@
     "@google/genai": "^1.16.0",
     "@google/generative-ai": "^0.21.0",
     "@modelcontextprotocol/sdk": "^1.0.4",
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "sharp": "^0.34.5"
   },
   "devDependencies": {
     "@types/mime": "^3.0.4",

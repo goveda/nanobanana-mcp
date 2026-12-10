@@ -1,4 +1,25 @@
-# NanoBanana MCP
+# NanoBanana MCP (GoVeda fork)
+
+Fork of [YCSE/nanobanana-mcp](https://github.com/YCSE/nanobanana-mcp) 1.1.1 (MIT). What this fork changes:
+
+- **Nano Banana 3 is the default model.** `set_model` and `NANOBANANA_MODEL` accept `nb3` (`gemini-nano-banana-3`), `nb2.1` (`gemini-nano-banana-2.1`), `flash` (`gemini-3.1-flash-image-preview`) and `pro` (`gemini-3-pro-image-preview`), or a full model ID. An unknown value is reported on stderr instead of silently falling back.
+- **Output resolution.** `gemini_generate_image` and `gemini_edit_image` take `image_size` (`1K`, `2K`, `4K`); `set_image_size` sets it for a session and `NANOBANANA_IMAGE_SIZE` sets the default. Without one, the model's default (about 1K) is used.
+- **Saved in the format asked for.** Nano Banana 3 returns JPEG. An `output_path` ending in `.jpg`/`.jpeg` keeps the JPEG (a 4K image is about 6.5 MB); any other path is saved as a real PNG (the original wrote JPEG bytes into `.png` files).
+- **Small inline previews.** The image returned to the MCP client is a JPEG preview at most 1568 px on the long side; the saved file keeps full resolution. A 4K image inline would exceed client image limits.
+- **Reference images are made safe to send.** Transparent images are put on white (the colour under transparent pixels is arbitrary and the model sees it), and references larger than 2048 px are shrunk, so a request stays under Gemini's 20 MB limit. The image being edited keeps full resolution and is re-encoded only above 7 MB.
+- **Edits keep the rest of the image.** The edit prompt asks the model to change only what it is told to, instead of "create a completely new image".
+- **The API key travels in the `x-goog-api-key` header**, not the URL.
+- `dist/` is committed, so `npx -y github:goveda/nanobanana-mcp#<tag>` runs without a build step.
+
+```bash
+claude mcp add nano-banana -e GOOGLE_AI_API_KEY=your_api_key -e NANOBANANA_MODEL=nb3 -- npx -y github:goveda/nanobanana-mcp#v1.2.0
+```
+
+The original README follows.
+
+---
+
+## NanoBanana MCP (original README)
 
 [![npm](https://img.shields.io/npm/v/@ycse/nanobanana-mcp)](https://www.npmjs.com/package/@ycse/nanobanana-mcp)
 [![MCP](https://img.shields.io/badge/MCP-1.0.1-blue)](https://modelcontextprotocol.io)
